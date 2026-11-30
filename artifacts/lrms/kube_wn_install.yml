@@ -29,3 +29,6 @@
       kube_type_of_node: 'wn'
       kube_server: '{{ kube_front_end_ip }}'
       kube_api_server: '{{ kube_front_end_ip }}'
+      # Extra args for kubelet to set the provider-id for the node for Cluster Autoscaler
+      kubelet_extra_args_dict:
+        provider-id: im://{{ IM_INFRASTRUCTURE_ID | default('infid') }}/{{ IM_NODE_NUM | default('vmid') }}
