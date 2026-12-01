@@ -76,7 +76,7 @@
 
     - name: Start pulling Scipion apptainer container asynchronously
       shell: |
-        python3 harbor_sif_download.py rinchen.cnb.csic.es/scipion/apptainer-{{ CONTAINER_FLAVOUR }}:{{ CONTAINER_VERSION }} \
+        python3 harbor_sif_download.py registry.egi.eu/eosc-data-commons.eu/apptainer-{{ CONTAINER_FLAVOUR }}:{{ CONTAINER_VERSION }} \
         -o apptainer-{{ CONTAINER_FLAVOUR }}:{{ CONTAINER_VERSION }}.sif --no-verify --no-ssl-verify && \
         touch apptainer-{{ CONTAINER_FLAVOUR }}:{{ CONTAINER_VERSION }}.downloaded
       args:
