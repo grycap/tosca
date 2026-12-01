@@ -17,7 +17,9 @@ import hashlib
 import ssl
 import urllib.request
 import urllib.error
- 
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from threading import Lock
+
  
 # ── Terminal colors ───────────────────────────────────────────────────────────
 RESET  = "\033[0m"
@@ -138,81 +140,111 @@ def verify_sha256(filepath, expected_digest):
     return sha256.hexdigest() == expected
  
  
-def download_blob(host, repo, digest, output_path, token, total_size, ssl_context=None):
-    """
-    Downloads a blob with resume support (Range requests).
-    Returns True if completed, False if the download should be retried
-    (e.g. expired token or network error).
-    """
+def download_blob(
+    host, repo, digest, output_path, token, total_size, ssl_context=None,
+    chunk_size=64 * 1024 * 1024, workers=8,
+):
+    """Download a blob concurrently in resumable HTTP ranges."""
     url = f"https://{host}/v2/{repo}/blobs/{digest}"
+    state_path = output_path + ".ranges.json"
     existing = os.path.getsize(output_path) if os.path.exists(output_path) else 0
- 
     if existing >= total_size:
         log("  File already complete.", GREEN)
         return True
- 
-    req = urllib.request.Request(url)
-    req.add_header("Authorization", f"Bearer {token}")
-    if existing > 0:
-        req.add_header("Range", f"bytes={existing}-")
-        log(f"  Resuming from {format_size(existing)} / {format_size(total_size)}", CYAN)
-    else:
-        log(f"  Total size: {format_size(total_size)}", CYAN)
- 
+
     try:
-        with urllib.request.urlopen(req, timeout=60, context=ssl_context) as resp:
-            # 206 = Partial Content (resume), 200 = full download from start
-            status = resp.status
-            if status == 200 and existing > 0:
-                # Server does not support Range requests — restart from scratch
-                log("  Server does not support resume; restarting download...", YELLOW)
-                existing = 0
- 
-            mode = "ab" if (status == 206) else "wb"
-            downloaded = existing
-            start_time = time.time()
-            last_print = start_time
- 
-            with open(output_path, mode) as f:
-                chunk_size = 1024 * 1024  # 1 MB
-                while True:
-                    chunk = resp.read(chunk_size)
-                    if not chunk:
-                        break
-                    f.write(chunk)
-                    downloaded += len(chunk)
- 
-                    now = time.time()
-                    elapsed = now - start_time
-                    if now - last_print >= 1.0:
-                        speed = (downloaded - existing) / elapsed if elapsed > 0 else 0
-                        pct = downloaded / total_size * 100 if total_size else 0
-                        remaining = (total_size - downloaded) / speed if speed > 0 else -1
-                        bar_len = 30
-                        filled = int(bar_len * pct / 100)
-                        bar = "█" * filled + "░" * (bar_len - filled)
-                        print(
-                            f"\r  [{bar}] {pct:5.1f}%  "
-                            f"{format_size(downloaded)}/{format_size(total_size)}  "
-                            f"{format_speed(speed)}  ETA {format_eta(remaining)}   ",
-                            end="", flush=True
-                        )
-                        last_print = now
- 
-            print()  # newline after progress bar
+        state = None
+        if os.path.exists(state_path):
+            try:
+                with open(state_path, encoding="utf-8") as state_file:
+                    candidate = json.load(state_file)
+                if candidate.get("total") == total_size and candidate.get("chunk") == chunk_size:
+                    state = candidate
+            except (OSError, ValueError):
+                pass
+        if state is None:
+            # Preserve the old sequential downloader's contiguous partial file.
+            start_at = existing
+            chunks = [[start, min(start + chunk_size, total_size) - 1]
+                      for start in range(start_at, total_size, chunk_size)]
+            state = {"total": total_size, "chunk": chunk_size, "start": start_at, "done": []}
+            with open(state_path + ".tmp", "w", encoding="utf-8") as state_file:
+                json.dump(state, state_file)
+            os.replace(state_path + ".tmp", state_path)
+        else:
+            chunks = [[start, min(start + chunk_size, total_size) - 1]
+                      for start in range(state["start"], total_size, chunk_size)]
+
+        completed = set(state["done"])
+        pending = [(i, bounds) for i, bounds in enumerate(chunks) if i not in completed]
+        if not pending:
             return True
- 
-    except urllib.error.HTTPError as e:
+        if existing:
+            log(f"  Resuming from {format_size(existing)} / {format_size(total_size)}", CYAN)
+        else:
+            log(f"  Parallel ranges: {len(pending)} workers={workers}, block={format_size(chunk_size)}", CYAN)
+
+        with open(output_path, "r+b" if os.path.exists(output_path) else "w+b") as output:
+            output.truncate(total_size)
+            output.flush()
+            lock = Lock()
+            file_lock = Lock()
+
+            def fetch_range(item):
+                index, (start, end) = item
+                req = urllib.request.Request(url)
+                req.add_header("Authorization", f"Bearer {token}")
+                req.add_header("Range", f"bytes={start}-{end}")
+                with urllib.request.urlopen(req, timeout=120, context=ssl_context) as response:
+                    if response.status != 206:
+                        raise RuntimeError(f"Range request returned HTTP {response.status}")
+                    content_range = response.headers.get("Content-Range", "")
+                    if content_range != f"bytes {start}-{end}/{total_size}":
+                        raise RuntimeError(f"Unexpected Content-Range: {content_range}")
+                    data = response.read(end - start + 1)
+                    if len(data) != end - start + 1 or response.read(1):
+                        raise RuntimeError(f"Incomplete range {start}-{end}")
+                with file_lock:
+                    output.seek(start)
+                    output.write(data)
+                    output.flush()
+                with lock:
+                    state["done"].append(index)
+                    with open(state_path + ".tmp", "w", encoding="utf-8") as state_file:
+                        json.dump(state, state_file)
+                    os.replace(state_path + ".tmp", state_path)
+                return len(data)
+
+            transferred = 0
+            started = time.time()
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(fetch_range, item) for item in pending]
+                for future in as_completed(futures):
+                    transferred += future.result()
+                    elapsed = max(time.time() - started, 0.001)
+                    pct = (state["start"] + transferred) / total_size * 100
+                    speed = transferred / elapsed
+                    remaining = (total_size - state["start"] - transferred) / speed if speed else -1
+                    print(
+                        f"\r  {pct:5.1f}%  {format_size(state['start'] + transferred)}/"
+                        f"{format_size(total_size)}  {format_speed(speed)}  ETA {format_eta(remaining)}   ",
+                        end="", flush=True,
+                    )
         print()
-        if e.code == 401:
+        if os.path.getsize(output_path) != total_size:
+            raise RuntimeError("Downloaded file size does not match manifest")
+        os.remove(state_path)
+        return True
+    except urllib.error.HTTPError as error:
+        print()
+        if error.code == 401:
             log("  Token expired, refreshing...", YELLOW)
-            return False  # signal to refresh token and retry
-        raise RuntimeError(f"HTTP error {e.code}: {e.reason}")
- 
-    except (urllib.error.URLError, TimeoutError, ConnectionResetError) as e:
+            return False
+        raise RuntimeError(f"HTTP error {error.code}: {error.reason}")
+    except (urllib.error.URLError, TimeoutError, ConnectionResetError) as error:
         print()
-        log(f"  Network error: {e}", YELLOW)
-        return False  # retryable
+        log(f"  Network error: {error}", YELLOW)
+        return False
  
  
 def main():
