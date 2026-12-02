@@ -1,47 +1,447 @@
 ---
-- hosts: localhost
+- name: Configure Kubernetes elasticity with Cluster Autoscaler and IM externalgrpc
+  hosts: localhost
   connection: local
+  become: true
+  gather_facts: false
+  vars:
+    kubeconfig_path: /etc/kubernetes/admin.conf
+    elastic_namespace: kube-system
+    elastic_workdir: /usr/local/ec3
+    im_auth_pvc_name_effective: "{{ im_auth_pvc_name | default('') }}"
+    im_refresh_credentials_secret: im-token-refresh-credentials
+    im_auth_bootstrap_secret: im-auth-bootstrap
+    token_refresh_image_effective: "{{ token_refresh_image | default('python:3.12-slim') }}"
+
+    ca_chart_version_effective: "{{ ca_chart_version | default('9.60.1') }}"
+    ca_image_tag_effective: "{{ ca_image_tag | default('v1.36.2') }}"
+    im_adapter_image_effective: "{{ im_autoscaler_image | default('ghcr.io/grycap/im-autoscaler:latest') }}"
+    ca_values_file: /usr/local/ec3/cluster-autoscaler-values.yaml
+    adapter_manifest_file: /usr/local/ec3/im-externalgrpc.yaml
+    resource_reservation_effective: "{{ resource_reservation_percent | default(20) }}"
+    max_pods_effective: "{{ max_pods | default(110) }}"
+    min_workers_effective: "{{ min_wn_num | default(0) }}"
+    max_workers_effective: "{{ max_wn_num | default(10) }}"
+
   tasks:
-    - name: Create dir /usr/local/ec3/
-      file:
-        path: /usr/local/ec3/
-        state: directory
-        mode: '755'
+    - name: Validate required IM and autoscaler inputs
+      ansible.builtin.assert:
+        that:
+          - auth_token is mapping
+          - auth_token.url is defined
+          - auth_token.token is defined
+          - auth_token.url | length > 0
+          - auth_token.token | length > 0
+          - CLIENT_ID is defined
+          - CLIENT_SECRET is defined
+          - CLIENT_ID | length > 0
+          - CLIENT_SECRET | length > 0
+          - token_refresh_image_effective | length > 0
+          - im_auth_pvc_name_effective | length > 0
+          - im_url is defined
+          - im_url is match('^https://')
+          - IM_INFRASTRUCTURE_ID is defined
+          - IM_INFRASTRUCTURE_ID | length > 0
+        fail_msg: >-
+          Elastic Kubernetes requires a valid auth_token, CLIENT_ID/CLIENT_SECRET,
+          token_refresh_image (Python 3 with outbound HTTPS access), an existing
+          shared PVC name in im_auth_pvc_name, HTTPS im_url, IM infrastructure ID,
+          and consistent worker/resource limits.
+      no_log: true
 
-    - name: Check if auth file exists
-      stat:
-        path: /usr/local/ec3/auth.dat
-      register: auth_file
+    - name: Check if the OAuth client credential Secret exists
+      command: >
+        kubectl -n {{ elastic_namespace | quote }} get secret {{ im_refresh_credentials_secret | quote }}
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+      register: refresh_secret_check
+      failed_when: false
 
-    - name: Create auth file from auth token
-      get_url:
-        url: "{{ auth_token['url'] }}"
-        dest: /usr/local/ec3/auth.dat
-        force: no
-        headers:
-          Authorization: "Bearer {{ auth_token['token'] }}"
-      when: not auth_file.stat.exists
+    - name: Create the OAuth client credential Secret used only by the refresh CronJob
+      command: >
+        kubectl -n {{ elastic_namespace | quote }} create secret generic {{ im_refresh_credentials_secret | quote }}
+        --from-literal=client-id={{ CLIENT_ID | quote }} --from-literal=client-secret={{ CLIENT_SECRET | quote }}
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+      no_log: true
+      when: refresh_secret_check.rc != 0
 
-    - name: Download refresh_token.py
-      get_url:
-        dest: /usr/local/ec3/refresh_token.py
-        url: https://raw.githubusercontent.com/grycap/ec3/master/templates/refresh_token.py
-        mode: '700'
+    - name: Create the bootstrap credentials Secret used only to fetch auth.dat when absent
+      command: >
+        kubectl -n {{ elastic_namespace | quote }} create secret generic {{ im_auth_bootstrap_secret | quote }}
+        --from-literal=url={{ auth_token.url | quote }} --from-literal=token={{ auth_token.token | quote }}
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+      no_log: true
+      when: refresh_secret_check.rc != 0
 
-    - name: Get refresh token
-      command: "/usr/local/ec3/refresh_token.py {{ CLIENT_ID }} {{ CLIENT_SECRET }}"
-      ignore_errors: true
+    - name: Publish the token refresh helper as a ConfigMap
+      shell: >-
+        set -o pipefail &&
+        kubectl -n {{ elastic_namespace | quote }} create configmap im-token-refresh-script
+        --from-file=k8s_refresh_token.py={{ (playbook_dir ~ '/k8s_refresh_token.py') | quote }}
+        --dry-run=client -o yaml | kubectl apply -f -
+      args:
+        executable: /bin/bash
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+      register: refresh_script_configmap
+      changed_when: "'created' in refresh_script_configmap.stdout or 'configured' in refresh_script_configmap.stdout"
 
-    # @TODO: Move to a K8s CronJob
-    - name: Add cron job to refresh token
-      cron:
-        name: "refresh token"
-        minute: "*/5"
-        job: "[ -f /usr/local/ec3/auth.dat ] && /usr/local/ec3/refresh_token.py {{ CLIENT_ID }} {{ CLIENT_SECRET }}"
-        user: root
-        cron_file: refresh_token
-        state: present
+    - name: Create refresh CronJob and its least-privilege rollout RBAC
+      ansible.builtin.copy:
+        dest: "{{ elastic_workdir }}/im-token-refresh.yaml"
+        owner: root
+        group: root
+        mode: '0600'
+        content: |
+          apiVersion: v1
+          kind: ServiceAccount
+          metadata:
+            name: im-token-refresh
+            namespace: {{ elastic_namespace }}
+          ---
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: Role
+          metadata:
+            name: im-token-refresh
+            namespace: {{ elastic_namespace }}
+          rules:
+            - apiGroups: ["apps"]
+              resources: ["deployments"]
+              resourceNames: ["im-externalgrpc"]
+              verbs: ["get", "patch"]
+          ---
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: RoleBinding
+          metadata:
+            name: im-token-refresh
+            namespace: {{ elastic_namespace }}
+          subjects:
+            - kind: ServiceAccount
+              name: im-token-refresh
+              namespace: {{ elastic_namespace }}
+          roleRef:
+            apiGroup: rbac.authorization.k8s.io
+            kind: Role
+            name: im-token-refresh
+          ---
+          apiVersion: batch/v1
+          kind: CronJob
+          metadata:
+            name: im-token-refresh
+            namespace: {{ elastic_namespace }}
+          spec:
+            schedule: "*/5 * * * *"
+            suspend: true
+            concurrencyPolicy: Forbid
+            startingDeadlineSeconds: 180
+            successfulJobsHistoryLimit: 1
+            failedJobsHistoryLimit: 3
+            jobTemplate:
+              spec:
+                backoffLimit: 2
+                template:
+                  spec:
+                    serviceAccountName: im-token-refresh
+                    automountServiceAccountToken: true
+                    securityContext:
+                      runAsNonRoot: true
+                      runAsUser: 65532
+                      runAsGroup: 65532
+                      fsGroup: 65532
+                      seccompProfile:
+                        type: RuntimeDefault
+                    restartPolicy: OnFailure
+                    nodeSelector:
+                      node-role.kubernetes.io/control-plane: ""
+                    tolerations:
+                      - key: node-role.kubernetes.io/control-plane
+                        operator: Exists
+                        effect: NoSchedule
+                      - key: node-role.kubernetes.io/master
+                        operator: Exists
+                        effect: NoSchedule
+                    containers:
+                      - name: refresh
+                        image: "{{ token_refresh_image_effective }}"
+                        imagePullPolicy: IfNotPresent
+                        command: ["python3"]
+                        args: ["/opt/im-token-refresh/k8s_refresh_token.py"]
+                        env:
+                          - name: POD_NAMESPACE
+                            valueFrom:
+                              fieldRef:
+                                fieldPath: metadata.namespace
+                          - name: CLIENT_ID
+                            valueFrom:
+                              secretKeyRef:
+                                name: {{ im_refresh_credentials_secret }}
+                                key: client-id
+                          - name: CLIENT_SECRET
+                            valueFrom:
+                              secretKeyRef:
+                                name: {{ im_refresh_credentials_secret }}
+                                key: client-secret
+                          - name: AUTH_BOOTSTRAP_URL
+                            valueFrom:
+                              secretKeyRef:
+                                name: {{ im_auth_bootstrap_secret }}
+                                key: url
+                          - name: AUTH_BOOTSTRAP_TOKEN
+                            valueFrom:
+                              secretKeyRef:
+                                name: {{ im_auth_bootstrap_secret }}
+                                key: token
+                          - name: AUTH_FILE
+                            value: /usr/local/ec3/auth.dat
+                          - name: REFRESH_TOKEN_FILE
+                            value: /usr/local/ec3/refresh.dat
+                          - name: RESTART_DEPLOYMENT
+                            value: im-externalgrpc
+                          - name: PYTHONDONTWRITEBYTECODE
+                            value: "1"
+                        securityContext:
+                          allowPrivilegeEscalation: false
+                          runAsNonRoot: true
+                          runAsUser: 65532
+                          runAsGroup: 65532
+                          readOnlyRootFilesystem: true
+                          capabilities:
+                            drop: ["ALL"]
+                          seccompProfile:
+                            type: RuntimeDefault
+                        volumeMounts:
+                          - name: im-auth-files
+                            mountPath: /usr/local/ec3
+                          - name: refresh-script
+                            mountPath: /opt/im-token-refresh
+                            readOnly: true
+                    volumes:
+                      - name: im-auth-files
+                        persistentVolumeClaim:
+                          claimName: {{ im_auth_pvc_name_effective }}
+                      - name: refresh-script
+                        configMap:
+                          name: im-token-refresh-script
+                          defaultMode: 0444
 
-    # @TODO: Install and configure K8s Cluster Autoscaler
+    - name: Create CA Helm values for the externalgrpc provider
+      ansible.builtin.copy:
+        dest: "{{ ca_values_file }}"
+        owner: root
+        group: root
+        mode: '0600'
+        content: |
+          fullnameOverride: cluster-autoscaler
+          cloudProvider: externalgrpc
+          image:
+            repository: registry.k8s.io/autoscaling/cluster-autoscaler
+            tag: "{{ ca_image_tag_effective }}"
+            pullPolicy: IfNotPresent
+          autoDiscovery:
+            clusterName: externalgrpc-unused
+          autoscalingGroups: []
+          # Keep the control loop alive when the worker group scales to zero.
+          nodeSelector:
+            node-role.kubernetes.io/control-plane: ""
+          tolerations:
+            - key: node-role.kubernetes.io/control-plane
+              operator: Exists
+              effect: NoSchedule
+            - key: node-role.kubernetes.io/master
+              operator: Exists
+              effect: NoSchedule
+          cloudConfigPath: /etc/cluster-autoscaler/cloud-config
+          extraArgs:
+            cloud-config: /etc/cluster-autoscaler/cloud-config
+            scan-interval: 60s
+            scale-down-enabled: true
+            max-nodes-total: "{{ (max_workers_effective | int) + 1 }}"
+            skip-nodes-with-local-storage: true
+            skip-nodes-with-system-pods: false
+            scale-down-unneeded-time: 5m
+            scale-down-delay-after-add: 5m
+            max-node-provision-time: 20m
+            max-nodes-per-scaleup: 1
+          extraObjects:
+            - apiVersion: v1
+              kind: ConfigMap
+              metadata:
+                name: cluster-autoscaler-externalgrpc-config
+                namespace: {{ elastic_namespace }}
+              data:
+                cloud-config: |-
+                  address: "im-externalgrpc.{{ elastic_namespace }}.svc:8086"
+                  grpc_timeout: 120s
+          extraVolumeMounts:
+            - name: externalgrpc-cloud-config
+              mountPath: /etc/cluster-autoscaler
+              readOnly: true
+          extraVolumes:
+            - name: externalgrpc-cloud-config
+              configMap:
+                name: cluster-autoscaler-externalgrpc-config
 
-    # @TODO: Install and configure IM external grpc scaler
+    - name: Add the upstream Cluster Autoscaler Helm repository
+      command: helm repo add autoscaler https://kubernetes.github.io/autoscaler --force-update
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+      changed_when: false
+
+    - name: Install or upgrade Cluster Autoscaler using the pinned chart
+      command: >-
+        helm upgrade --install cluster-autoscaler autoscaler/cluster-autoscaler --version {{ ca_chart_version_effective }}
+        --namespace {{ elastic_namespace }} --create-namespace --values {{ ca_values_file }} --wait --timeout 15m
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+      register: ca_helm_install
+      changed_when: "'has been upgraded' in ca_helm_install.stdout or 'has been installed' in ca_helm_install.stdout"
+
+    - name: Create the IM externalgrpc adapter manifest
+      ansible.builtin.copy:
+        dest: "{{ adapter_manifest_file }}"
+        owner: root
+        group: root
+        mode: '0600'
+        content: |
+          apiVersion: v1
+          kind: Service
+          metadata:
+            name: im-externalgrpc
+            namespace: {{ elastic_namespace }}
+            labels:
+              app.kubernetes.io/name: im-externalgrpc
+          spec:
+            type: ClusterIP
+            selector:
+              app.kubernetes.io/name: im-externalgrpc
+            ports:
+              - name: grpc
+                port: 8086
+                targetPort: grpc
+                protocol: TCP
+          ---
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: im-externalgrpc
+            namespace: {{ elastic_namespace }}
+            labels:
+              app.kubernetes.io/name: im-externalgrpc
+          spec:
+            replicas: 1
+            strategy:
+              type: Recreate
+            selector:
+              matchLabels:
+                app.kubernetes.io/name: im-externalgrpc
+            template:
+              metadata:
+                labels:
+                  app.kubernetes.io/name: im-externalgrpc
+              spec:
+                automountServiceAccountToken: false
+                # The adapter must remain available when there are no workers.
+                nodeSelector:
+                  node-role.kubernetes.io/control-plane: ""
+                tolerations:
+                  - key: node-role.kubernetes.io/control-plane
+                    operator: Exists
+                    effect: NoSchedule
+                  - key: node-role.kubernetes.io/master
+                    operator: Exists
+                    effect: NoSchedule
+                securityContext:
+                  runAsNonRoot: true
+                  runAsUser: 65532
+                  runAsGroup: 65532
+                  fsGroup: 65532
+                  seccompProfile:
+                    type: RuntimeDefault
+                containers:
+                  - name: im-externalgrpc
+                    image: "{{ im_adapter_image_effective }}"
+                    imagePullPolicy: Always
+                    args:
+                      - --listen=:8086
+                      - --im-url={{ im_url }}
+                      - --infrastructure-id={{ IM_INFRASTRUCTURE_ID }}
+                      - --im-auth-file=/usr/local/ec3/auth.dat
+                      - --worker-node-name=wn
+                      - --node-group-id={{ IM_INFRASTRUCTURE_ID }}/wn
+                      - --node-provider-id-template=im://{{ IM_INFRASTRUCTURE_ID }}/{imID}
+                      - --min-size={{ min_workers_effective }}
+                      - --max-size={{ max_workers_effective }}
+                      - --resource-reservation-percent={{ resource_reservation_effective }}
+                      - --max-pods={{ max_pods_effective }}
+                      - --architecture=amd64
+                      - --operating-system=linux
+                    ports:
+                      - name: grpc
+                        containerPort: 8086
+                        protocol: TCP
+                    resources:
+                      requests:
+                        cpu: 100m
+                        memory: 128Mi
+                      limits:
+                        cpu: 500m
+                        memory: 512Mi
+                    securityContext:
+                      allowPrivilegeEscalation: false
+                      readOnlyRootFilesystem: true
+                      capabilities:
+                        drop: ["ALL"]
+                    volumeMounts:
+                      - name: im-auth-files
+                        mountPath: /usr/local/ec3
+                        readOnly: true
+                volumes:
+                  - name: im-auth-files
+                    persistentVolumeClaim:
+                      claimName: {{ im_auth_pvc_name_effective }}
+
+    - name: Apply refresh CronJob and RBAC before starting the adapter
+      command: kubectl apply -f "{{ elastic_workdir }}/im-token-refresh.yaml"
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+      register: refresh_cronjob_apply
+      changed_when: "'created' in refresh_cronjob_apply.stdout or 'configured' in refresh_cronjob_apply.stdout"
+
+    - name: Initialize auth.dat and refresh.dat on the shared PVC before adapter startup
+      shell: |
+        set -eu
+        job_name="im-token-refresh-bootstrap-$(date +%s)"
+        kubectl -n {{ elastic_namespace | quote }} create job --from=cronjob/im-token-refresh "$job_name"
+        kubectl -n {{ elastic_namespace | quote }} wait --for=condition=complete "job/$job_name" --timeout=10m
+      args:
+        executable: /bin/bash
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+      changed_when: true
+
+    - name: Apply the IM externalgrpc adapter
+      command: kubectl apply -f "{{ adapter_manifest_file }}"
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+      register: adapter_apply
+      changed_when: "'configured' in adapter_apply.stdout or 'created' in adapter_apply.stdout"
+
+    - name: Wait for Cluster Autoscaler rollout
+      command: kubectl -n {{ elastic_namespace | quote }} rollout status deployment/cluster-autoscaler --timeout=10m
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+      changed_when: false
+
+    - name: Wait for IM externalgrpc adapter rollout
+      command: kubectl -n {{ elastic_namespace | quote }} rollout status deployment/im-externalgrpc --timeout=10m
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+      changed_when: false
+
+    - name: Enable the token refresh schedule after the adapter is ready
+      command: kubectl -n {{ elastic_namespace }} patch cronjob/im-token-refresh --type=merge -p '{"spec":{"suspend":false}}'
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+      changed_when: true

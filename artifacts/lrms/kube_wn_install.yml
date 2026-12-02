@@ -5,6 +5,17 @@
     vnode_prefix: vnode-
     csi_driver: "{{ kube_csi_driver | default('NFS') }}"
   pre_tasks:
+    - name: Require IM identifiers for a stable Kubernetes providerID
+      ansible.builtin.assert:
+        that:
+          - IM_INFRASTRUCTURE_ID is defined
+          - IM_INFRASTRUCTURE_ID | length > 0
+          - IM_NODE_NUM is defined
+          - IM_NODE_NUM | length > 0
+        fail_msg: >-
+          The IM must inject IM_INFRASTRUCTURE_ID and IM_NODE_NUM for each worker;
+          refusing to register a placeholder providerID.
+
     # Avoid error in ntp installation in Debian
     - name: Remove systemd-timesyncd in Debian systems
       package:
@@ -29,6 +40,6 @@
       kube_type_of_node: 'wn'
       kube_server: '{{ kube_front_end_ip }}'
       kube_api_server: '{{ kube_front_end_ip }}'
-      # Extra args for kubelet to set the provider-id for the node for Cluster Autoscaler
+      # Must match the IM-ID providerID template used by kube_elastic.yml.
       kubelet_extra_args_dict:
-        provider-id: "im://{{ IM_INFRASTRUCTURE_ID | default('infid') }}/{{ IM_NODE_NUM | default('vmid') }}"
+        provider-id: "im://{{ IM_INFRASTRUCTURE_ID }}/{{ IM_NODE_NUM }}"
