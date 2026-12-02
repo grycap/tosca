@@ -199,16 +199,22 @@ def request_token(endpoint, form):
 
 
 def get_or_refresh_tokens(auth_path, refresh_path):
-    client_id = os.environ.get("CLIENT_ID", "")
-    client_secret = os.environ.get("CLIENT_SECRET", "")
-    if not client_id or not client_secret:
-        raise RuntimeError("OAuth client credentials are not configured")
-
     access_token = read_access_token(auth_path)
     claims = decode_jwt_claims(access_token)
     expires = claims.get("exp")
     if not isinstance(expires, (int, float)):
         raise RuntimeError("access token has no valid expiration claim")
+    remaining = int(expires - time.time())
+    if remaining <= 0:
+        raise RuntimeError(
+            "access token has expired (exp={} Unix); no network request was made. "
+            "Provide a valid auth.dat from the IM before retrying".format(expires)
+        )
+
+    client_id = os.environ.get("CLIENT_ID", "")
+    client_secret = os.environ.get("CLIENT_SECRET", "")
+    if not client_id or not client_secret:
+        raise RuntimeError("OAuth client credentials are not configured")
 
     try:
         with open(refresh_path, "r", encoding="utf-8") as source:
