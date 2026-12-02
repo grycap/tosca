@@ -27,6 +27,8 @@
           - auth_token.token is defined
           - auth_token.url | length > 0
           - auth_token.token | length > 0
+          - refresh_token is defined
+          - refresh_token | length > 0
           - CLIENT_ID is defined
           - CLIENT_SECRET is defined
           - CLIENT_ID | length > 0
@@ -36,9 +38,9 @@
           - IM_INFRASTRUCTURE_ID is defined
           - IM_INFRASTRUCTURE_ID | length > 0
         fail_msg: >-
-          Elastic Kubernetes requires a valid auth_token, CLIENT_ID/CLIENT_SECRET,
-          token_refresh_image (Python 3 with outbound HTTPS access), HTTPS im_url,
-          IM infrastructure ID, and consistent worker/resource limits.
+          Elastic Kubernetes requires valid auth_token bootstrap credentials, a supplied
+          refresh_token, CLIENT_ID/CLIENT_SECRET, Python 3 with outbound HTTPS access,
+          HTTPS im_url, IM infrastructure ID, and consistent worker/resource limits.
       no_log: true
 
     - name: Check if the OAuth client credential Secret exists
@@ -49,23 +51,53 @@
       register: refresh_secret_check
       failed_when: false
 
-    - name: Create the OAuth client credential Secret used only by the refresh CronJob
-      command: >
-        kubectl -n {{ elastic_namespace | quote }} create secret generic {{ im_refresh_credentials_secret | quote }}
-        --from-literal=client-id={{ CLIENT_ID | quote }} --from-literal=client-secret={{ CLIENT_SECRET | quote }}
-      environment:
-        KUBECONFIG: "{{ kubeconfig_path }}"
-      no_log: true
-      when: refresh_secret_check.rc != 0
+    - when: refresh_secret_check.rc != 0
+      block:
 
-    - name: Create the bootstrap credentials Secret used only to fetch auth.dat when absent
-      command: >
+        - name: Preserve the configured refresh token input
+          ansible.builtin.set_fact:
+            refresh_token_value: "{{ refresh_token }}"
+          no_log: true
+
+        - name: Exchange the one-time token URL for a refresh token
+          ansible.builtin.uri:
+            url: "{{ refresh_token_value | regex_replace('^ott://', 'https://') }}"
+            method: GET
+            return_content: true
+            status_code: 200
+          register: ott_exchange_result
+          no_log: true
+          when:
+            - (refresh_token_value | regex_search('^ott://')) is not none
+
+        - name: Store the refresh token returned by the OTT endpoint
+          ansible.builtin.set_fact:
+            refresh_token_value: "{{ ott_exchange_result.content | trim }}"
+          no_log: true
+          when:
+            - (refresh_token_value | regex_search('^ott://')) is not none
+
+        - name: Apply the supplied refresh token and OAuth client credentials Secret
+          ansible.builtin.shell: >-
+            kubectl -n {{ elastic_namespace | quote }} create secret generic {{ im_refresh_credentials_secret | quote }}
+            --from-literal=refresh-token={{ refresh_token_value | quote }}
+            --from-literal=client-id={{ CLIENT_ID | quote }}
+            --from-literal=client-secret={{ CLIENT_SECRET | quote }}
+            --dry-run=client -o yaml | kubectl apply -f -
+          args:
+            executable: /bin/bash
+          environment:
+            KUBECONFIG: "{{ kubeconfig_path }}"
+          no_log: true
+
+    - name: Apply the supplied auth_token bootstrap Secret for the IM externalgrpc adapter
+      shell: >-
         kubectl -n {{ elastic_namespace | quote }} create secret generic {{ im_auth_bootstrap_secret | quote }}
         --from-literal=url={{ auth_token.url | quote }} --from-literal=token={{ auth_token.token | quote }}
+        --dry-run=client -o yaml | kubectl apply -f -
       environment:
         KUBECONFIG: "{{ kubeconfig_path }}"
       no_log: true
-      when: refresh_secret_check.rc != 0
 
     - name: Publish the token refresh helper as a ConfigMap
       shell: >-
@@ -177,6 +209,11 @@
                             valueFrom:
                               fieldRef:
                                 fieldPath: metadata.namespace
+                          - name: REFRESH_TOKEN
+                            valueFrom:
+                              secretKeyRef:
+                                name: {{ im_refresh_credentials_secret }}
+                                key: refresh-token
                           - name: CLIENT_ID
                             valueFrom:
                               secretKeyRef:

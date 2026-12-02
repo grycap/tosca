@@ -16,12 +16,13 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-"""Bootstrap auth.dat and create/refresh its OAuth refresh token in a PVC.
+"""Bootstrap auth.dat and refresh its access token using a supplied refresh token.
 
 Configuration is supplied through environment variables so credentials never
 need to appear in process arguments:
-  AUTH_FILE, REFRESH_TOKEN_FILE, AUTH_BOOTSTRAP_URL, AUTH_BOOTSTRAP_TOKEN,
-  CLIENT_ID, CLIENT_SECRET, POD_NAMESPACE, RESTART_DEPLOYMENT.
+  AUTH_FILE, REFRESH_TOKEN_FILE, REFRESH_TOKEN, AUTH_BOOTSTRAP_URL,
+  AUTH_BOOTSTRAP_TOKEN, CLIENT_ID, CLIENT_SECRET, POD_NAMESPACE,
+  RESTART_DEPLOYMENT.
 """
 
 import base64
@@ -39,7 +40,6 @@ import urllib.request
 
 DEFAULT_AUTH_FILE = "/usr/local/ec3/auth.dat"
 DEFAULT_REFRESH_TOKEN_FILE = "/usr/local/ec3/refresh.dat"
-TOKEN_SCOPES = "openid profile offline_access eduperson_entitlement email"
 REFRESH_BEFORE_SECONDS = 600
 
 
@@ -84,8 +84,44 @@ def http_json(url, data=None, headers=None, timeout=30):
             if response.status < 200 or response.status >= 300:
                 raise RuntimeError("HTTP request failed with status {}".format(response.status))
     except urllib.error.HTTPError as error:
-        # Do not log response bodies: OAuth providers may echo sensitive values.
-        raise RuntimeError("HTTP request failed with status {}".format(error.code)) from None
+        # Show the provider's diagnostic while redacting credentials/tokens in case
+        # the endpoint echoes submitted values in its error response.
+        raw_body = error.read(8192).decode("utf-8", errors="replace").strip()
+        secrets = [
+            os.environ.get("CLIENT_SECRET", ""),
+            os.environ.get("AUTH_BOOTSTRAP_TOKEN", ""),
+            os.environ.get("REFRESH_TOKEN", ""),
+        ]
+        for token_env in ("AUTH_FILE", "REFRESH_TOKEN_FILE"):
+            token_path = os.environ.get(token_env, "")
+            if token_path:
+                try:
+                    with open(token_path, "r", encoding="utf-8") as source:
+                        contents = source.read()
+                    secrets.append(contents)
+                    if token_env == "REFRESH_TOKEN_FILE":
+                        secrets.append(contents.strip())
+                except OSError:
+                    pass
+        safe_body = raw_body
+        for secret in sorted((value for value in secrets if value), key=len, reverse=True):
+            safe_body = safe_body.replace(secret, "[REDACTED]")
+        try:
+            parsed = json.loads(safe_body)
+            if isinstance(parsed, dict):
+                details = "; ".join(
+                    "{}={}".format(key, value)
+                    for key, value in parsed.items()
+                    if key in ("error", "error_description", "message", "detail")
+                    and isinstance(value, (str, int, float))
+                )
+                safe_body = details or safe_body
+        except json.JSONDecodeError:
+            pass
+        diagnostic = safe_body[:2000] if safe_body else "<empty response body>"
+        raise RuntimeError(
+            "HTTP request failed with status {}: {}".format(error.code, diagnostic)
+        ) from None
     except (urllib.error.URLError, TimeoutError) as error:
         raise RuntimeError("HTTP request failed ({})".format(type(error).__name__)) from None
     try:
@@ -211,49 +247,40 @@ def get_or_refresh_tokens(auth_path, refresh_path):
             "Provide a valid auth.dat from the IM before retrying".format(expires)
         )
 
-    client_id = os.environ.get("CLIENT_ID", "")
-    client_secret = os.environ.get("CLIENT_SECRET", "")
-    if not client_id or not client_secret:
-        raise RuntimeError("OAuth client credentials are not configured")
-
+    configured_refresh_token = os.environ.get("REFRESH_TOKEN", "").strip()
     try:
         with open(refresh_path, "r", encoding="utf-8") as source:
             refresh_token = source.read().strip()
     except FileNotFoundError:
         refresh_token = ""
 
-    endpoint = get_token_endpoint(access_token)
-    if not refresh_token:
-        log("refresh.dat is missing; obtaining an initial refresh token")
-        result = request_token(endpoint, {
-            "client_id": client_id,
-            "client_secret": client_secret,
-            "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
-            "subject_token_type": "urn:ietf:params:oauth:token-type:access_token",
-            "subject_token": access_token,
-            "scope": TOKEN_SCOPES,
-        })
-        refresh_token = result.get("refresh_token")
-        new_access_token = result.get("access_token")
-        if not refresh_token or not new_access_token:
-            raise RuntimeError("OAuth token exchange response is missing required tokens")
+    # Replace a persisted token only when explicitly requested. This allows an
+    # operator-supplied token to update the PVC without overwriting a rotated
+    # refresh token on every scheduled run.
+    replace_refresh_token = os.environ.get("REPLACE_REFRESH_TOKEN", "").lower() in ("1", "true", "yes")
+    if configured_refresh_token and (not refresh_token or replace_refresh_token):
+        refresh_token = configured_refresh_token
         atomic_write(refresh_path, refresh_token.encode("utf-8"))
-        save_access_token(auth_path, new_access_token)
-        log("Initial refresh token obtained and auth.dat updated")
-        return True
+        log("Initialized refresh.dat from the configured refresh_token input")
+    if not refresh_token:
+        raise RuntimeError("refresh.dat is missing and no refresh_token input was provided")
 
-    remaining = int(expires - time.time())
     log("Access token expires in {} seconds".format(remaining))
     if remaining >= REFRESH_BEFORE_SECONDS:
         log("Access token is valid; no refresh needed")
         return False
 
+    client_id = os.environ.get("CLIENT_ID", "")
+    client_secret = os.environ.get("CLIENT_SECRET", "")
+    if not client_id or not client_secret:
+        raise RuntimeError("OAuth client credentials are required to refresh the access token")
+
+    endpoint = get_token_endpoint(access_token)
     log("Access token is near expiry; refreshing it")
     result = request_token(endpoint, {
         "client_id": client_id,
         "client_secret": client_secret,
         "grant_type": "refresh_token",
-        "scope": TOKEN_SCOPES,
         "refresh_token": refresh_token,
     })
     new_access_token = result.get("access_token")

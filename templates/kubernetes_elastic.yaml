@@ -12,12 +12,20 @@ metadata:
   icon: images/elasticity.png
   tag: elastic
   tabs:
-    Elastic: .*
+    Elastic:
+      - refresh_token:
+          tag_type: secret
+      - max_wn_num
+      - min_wn_num
   parents:
     - kubernetes.yaml
 
 topology_template:
   inputs:
+    refresh_token:
+      type: string
+      description: Refresh Token to get the access token from the EGI AAI
+      required: yes
     max_wn_num:
       type: integer
       description: Maximum Number of WNs in the cluster
@@ -48,3 +56,4 @@ topology_template:
               min_wn_num: { get_input: min_wn_num }
               auth_token: { get_property: [ SELF, auth_token ] }
               im_url: "https://im.egi.eu/im"
+              refresh_token: { get_input: refresh_token }
