@@ -158,7 +158,7 @@
                       fsGroup: 65532
                       seccompProfile:
                         type: RuntimeDefault
-                    restartPolicy: OnFailure
+                    restartPolicy: Never
                     tolerations:
                       - key: node-role.kubernetes.io/control-plane
                         operator: Exists
