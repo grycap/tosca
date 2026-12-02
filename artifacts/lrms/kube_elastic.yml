@@ -5,7 +5,6 @@
   vars:
     kubeconfig_path: /etc/kubernetes/admin.conf
     elastic_namespace: kube-system
-    elastic_workdir: /usr/local/ec3
     im_auth_pvc_name_effective: im-auth
     im_refresh_credentials_secret: im-token-refresh-credentials
     im_auth_bootstrap_secret: im-auth-bootstrap
@@ -14,8 +13,6 @@
     ca_chart_version_effective: "{{ ca_chart_version | default('9.60.1') }}"
     ca_image_tag_effective: "{{ ca_image_tag | default('v1.36.2') }}"
     im_adapter_image_effective: "{{ im_autoscaler_image | default('ghcr.io/grycap/im-autoscaler:latest') }}"
-    ca_values_file: /usr/local/ec3/cluster-autoscaler-values.yaml
-    adapter_manifest_file: /usr/local/ec3/im-externalgrpc.yaml
     resource_reservation_effective: "{{ resource_reservation_percent | default(20) }}"
     max_pods_effective: "{{ max_pods | default(110) }}"
     min_workers_effective: "{{ min_wn_num | default(0) }}"
@@ -87,7 +84,7 @@
 
     - name: Create refresh CronJob and its least-privilege rollout RBAC
       ansible.builtin.copy:
-        dest: "{{ elastic_workdir }}/im-token-refresh.yaml"
+        dest: "/var/tmp/im-token-refresh.yaml"
         owner: root
         group: root
         mode: '0600'
@@ -122,6 +119,18 @@
             apiGroup: rbac.authorization.k8s.io
             kind: Role
             name: im-token-refresh
+          ---
+          apiVersion: v1
+          kind: PersistentVolumeClaim
+          metadata:
+            name: {{ im_auth_pvc_name_effective }}
+            namespace: {{ elastic_namespace }}
+          spec:
+            accessModes:
+              - ReadWriteMany
+            resources:
+              requests:
+                storage: 128Mi
           ---
           apiVersion: batch/v1
           kind: CronJob
@@ -223,7 +232,7 @@
 
     - name: Create CA Helm values for the externalgrpc provider
       ansible.builtin.copy:
-        dest: "{{ ca_values_file }}"
+        dest: "/var/tmp/cluster-autoscaler-values.yaml"
         owner: root
         group: root
         mode: '0600'
@@ -287,7 +296,7 @@
     - name: Install or upgrade Cluster Autoscaler using the pinned chart
       command: >-
         helm upgrade --install cluster-autoscaler autoscaler/cluster-autoscaler --version {{ ca_chart_version_effective }}
-        --namespace {{ elastic_namespace }} --create-namespace --values {{ ca_values_file }} --wait --timeout 15m
+        --namespace {{ elastic_namespace }} --create-namespace --values /var/tmp/cluster-autoscaler-values.yaml --wait --timeout 15m
       environment:
         KUBECONFIG: "{{ kubeconfig_path }}"
       register: ca_helm_install
@@ -295,7 +304,7 @@
 
     - name: Create the IM externalgrpc adapter manifest
       ansible.builtin.copy:
-        dest: "{{ adapter_manifest_file }}"
+        dest: "/var/tmp/im-externalgrpc.yaml"
         owner: root
         group: root
         mode: '0600'
@@ -398,7 +407,7 @@
                       claimName: {{ im_auth_pvc_name_effective }}
 
     - name: Apply refresh CronJob and RBAC before starting the adapter
-      command: kubectl apply -f "{{ elastic_workdir }}/im-token-refresh.yaml"
+      command: kubectl apply -f "/var/tmp/im-token-refresh.yaml"
       environment:
         KUBECONFIG: "{{ kubeconfig_path }}"
       register: refresh_cronjob_apply
@@ -417,7 +426,7 @@
       changed_when: true
 
     - name: Apply the IM externalgrpc adapter
-      command: kubectl apply -f "{{ adapter_manifest_file }}"
+      command: kubectl apply -f /var/tmp/im-externalgrpc.yaml
       environment:
         KUBECONFIG: "{{ kubeconfig_path }}"
       register: adapter_apply
