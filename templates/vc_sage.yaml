@@ -239,7 +239,8 @@ topology_template:
               ishare_pr_iss: { get_input: identity_provider_satellite_id }
               sage_tls_cert: { get_input: ishare_certificate }
               sage_tls_cert_password: { get_input: ishare_certificate_pass }
-              branch: develop
+              branch: v0.13.4
+              connector_version: 2026-11-30_120642
       requirements:
         - host: simple_node
 
