@@ -353,6 +353,7 @@
                     imagePullPolicy: Always
                     args:
                       - --listen=:8086
+                      - --log-level=info
                       - --im-url={{ im_url }}
                       - --infrastructure-id={{ IM_INFRASTRUCTURE_ID }}
                       - --im-auth-file=/usr/local/ec3/auth.dat
