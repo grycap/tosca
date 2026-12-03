@@ -19,6 +19,7 @@ metadata:
       - min_wn_num
   parents:
     - kubernetes.yaml
+    - oscar.yaml
 
 topology_template:
   inputs:

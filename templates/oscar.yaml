@@ -73,7 +73,7 @@ metadata:
           pattern: "[0-9]*[TGMK]i"
 
   childs:
-    - oscar_elastic.yaml
+    - kubernetes_elastic.yaml
     - oscar_function.yaml
     - prometheus.yaml
     - registry.yaml
