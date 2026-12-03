@@ -163,6 +163,31 @@ def decode_jwt_claims(token):
         raise RuntimeError("access token JWT payload is invalid") from None
 
 
+def check_refresh_token_expiry(token, now=None):
+    """Check a JWT refresh token's exp locally, without contacting the issuer."""
+    parts = token.split(".")
+    if len(parts) < 2:
+        log("WARNING: refresh token is opaque; its expiration cannot be checked locally, proceeding with normal refresh")
+        return None
+    payload = parts[1]
+    payload += "=" * (-len(payload) % 4)
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(payload.encode("ascii")).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+        log("WARNING: refresh token JWT payload cannot be decoded; expiration cannot be checked locally, proceeding with normal refresh")
+        return None
+    expiry = claims.get("exp")
+    if not isinstance(expiry, (int, float)):
+        log("WARNING: refresh token has no numeric exp claim; expiration cannot be checked locally, proceeding with normal refresh")
+        return None
+    current_time = time.time() if now is None else now
+    if expiry <= current_time:
+        raise RuntimeError("refresh token has expired (exp={} Unix); no refresh request was made".format(int(expiry)))
+    remaining = int(expiry - current_time)
+    log("Refresh token has not expired; {} seconds remain".format(remaining))
+    return expiry
+
+
 def auth_line_fields(line):
     return [part.strip() for part in line.split(";")]
 
@@ -235,17 +260,11 @@ def request_token(endpoint, form):
 
 
 def get_or_refresh_tokens(auth_path, refresh_path):
+    # The access token may already be expired. Decode its issuer only to discover
+    # the OAuth endpoint; validity is determined by the authorization server when
+    # it validates the refresh token grant below.
     access_token = read_access_token(auth_path)
-    claims = decode_jwt_claims(access_token)
-    expires = claims.get("exp")
-    if not isinstance(expires, (int, float)):
-        raise RuntimeError("access token has no valid expiration claim")
-    remaining = int(expires - time.time())
-    if remaining <= 0:
-        raise RuntimeError(
-            "access token has expired (exp={} Unix); no network request was made. "
-            "Provide a valid auth.dat from the IM before retrying".format(expires)
-        )
+    decode_jwt_claims(access_token)
 
     configured_refresh_token = os.environ.get("REFRESH_TOKEN", "").strip()
     try:
@@ -264,11 +283,7 @@ def get_or_refresh_tokens(auth_path, refresh_path):
         log("Initialized refresh.dat from the configured refresh_token input")
     if not refresh_token:
         raise RuntimeError("refresh.dat is missing and no refresh_token input was provided")
-
-    log("Access token expires in {} seconds".format(remaining))
-    if remaining >= REFRESH_BEFORE_SECONDS:
-        log("Access token is valid; no refresh needed")
-        return False
+    check_refresh_token_expiry(refresh_token)
 
     client_id = os.environ.get("CLIENT_ID", "")
     client_secret = os.environ.get("CLIENT_SECRET", "")
@@ -276,7 +291,7 @@ def get_or_refresh_tokens(auth_path, refresh_path):
         raise RuntimeError("OAuth client credentials are required to refresh the access token")
 
     endpoint = get_token_endpoint(access_token)
-    log("Access token is near expiry; refreshing it")
+    log("Refresh token is unexpired; requesting access-token renewal")
     result = request_token(endpoint, {
         "client_id": client_id,
         "client_secret": client_secret,
@@ -290,7 +305,7 @@ def get_or_refresh_tokens(auth_path, refresh_path):
     if rotated_refresh_token:
         atomic_write(refresh_path, rotated_refresh_token.encode("utf-8"))
     save_access_token(auth_path, new_access_token)
-    log("Access token refreshed and auth.dat updated")
+    log("Refresh token accepted; access token refreshed and auth.dat updated")
     return True
 
 
