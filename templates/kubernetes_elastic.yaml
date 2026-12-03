@@ -50,8 +50,6 @@ topology_template:
           configure:
             implementation: https://raw.githubusercontent.com/grycap/tosca/main/artifacts/lrms/kube_elastic.yml
             inputs:
-              CLIENT_ID: client_id
-              CLIENT_SECRET: client_secret
               max_wn_num: { get_input: max_wn_num }
               min_wn_num: { get_input: min_wn_num }
               auth_token: { get_property: [ SELF, auth_token ] }

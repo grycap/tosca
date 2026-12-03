@@ -21,8 +21,7 @@
 Configuration is supplied through environment variables so credentials never
 need to appear in process arguments:
   AUTH_FILE, REFRESH_TOKEN_FILE, REFRESH_TOKEN, AUTH_BOOTSTRAP_URL,
-  AUTH_BOOTSTRAP_TOKEN, CLIENT_ID, CLIENT_SECRET, POD_NAMESPACE,
-  RESTART_DEPLOYMENT.
+  AUTH_BOOTSTRAP_TOKEN, POD_NAMESPACE, RESTART_DEPLOYMENT.
 """
 
 import base64
@@ -88,7 +87,6 @@ def http_json(url, data=None, headers=None, timeout=30):
         # the endpoint echoes submitted values in its error response.
         raw_body = error.read(8192).decode("utf-8", errors="replace").strip()
         secrets = [
-            os.environ.get("CLIENT_SECRET", ""),
             os.environ.get("AUTH_BOOTSTRAP_TOKEN", ""),
             os.environ.get("REFRESH_TOKEN", ""),
         ]
@@ -151,30 +149,28 @@ def download_auth_file(path):
     log("Downloaded auth.dat to the persistent volume")
 
 
-def decode_jwt_claims(token):
+def decode_jwt_claims(token, token_name="access token"):
+    """Decode JWT claims without verifying the signature; the issuer validates grants."""
     parts = token.split(".")
-    if len(parts) < 2:
-        raise RuntimeError("access token is not a decodable JWT")
-    payload = parts[1]
-    payload += "=" * (-len(payload) % 4)
-    try:
-        return json.loads(base64.urlsafe_b64decode(payload.encode("ascii")).decode("utf-8"))
-    except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
-        raise RuntimeError("access token JWT payload is invalid") from None
-
-
-def check_refresh_token_expiry(token, now=None):
-    """Check a JWT refresh token's exp locally, without contacting the issuer."""
-    parts = token.split(".")
-    if len(parts) < 2:
-        log("WARNING: refresh token is opaque; its expiration cannot be checked locally, proceeding with normal refresh")
-        return None
+    if len(parts) != 3 or not parts[1]:
+        raise RuntimeError("{} is not a decodable JWT".format(token_name))
     payload = parts[1]
     payload += "=" * (-len(payload) % 4)
     try:
         claims = json.loads(base64.urlsafe_b64decode(payload.encode("ascii")).decode("utf-8"))
     except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
-        log("WARNING: refresh token JWT payload cannot be decoded; expiration cannot be checked locally, proceeding with normal refresh")
+        raise RuntimeError("{} JWT payload is invalid".format(token_name)) from None
+    if not isinstance(claims, dict):
+        raise RuntimeError("{} JWT payload must contain an object".format(token_name))
+    return claims
+
+
+def check_refresh_token_expiry(token, now=None):
+    """Check a JWT refresh token's exp locally, without contacting the issuer."""
+    try:
+        claims = decode_jwt_claims(token, "refresh token")
+    except RuntimeError:
+        log("WARNING: refresh token expiration cannot be checked locally; proceeding with normal refresh")
         return None
     expiry = claims.get("exp")
     if not isinstance(expiry, (int, float)):
@@ -186,33 +182,6 @@ def check_refresh_token_expiry(token, now=None):
     remaining = int(expiry - current_time)
     log("Refresh token has not expired; {} seconds remain".format(remaining))
     return expiry
-
-
-def auth_line_fields(line):
-    return [part.strip() for part in line.split(";")]
-
-
-def read_access_token(auth_path):
-    with open(auth_path, "r", encoding="utf-8") as source:
-        lines = source.read().splitlines()
-    # Prefer the IM bearer token. Also support the EC3 OIDC credential entry,
-    # where the access token is stored in its password field.
-    candidates = []
-    for line in lines:
-        lowered = line.lower()
-        fields = auth_line_fields(line)
-        if "infrastructuremanager" in lowered:
-            candidates.extend((field.split("=", 1)[1].strip().strip("'\"")
-                               for field in fields
-                               if field.lower().startswith("token =") and "=" in field))
-        if "3.x_oidc_access_token" in lowered:
-            candidates.extend((field.split("=", 1)[1].strip().strip("'\"")
-                               for field in fields
-                               if field.lower().startswith("password =") and "=" in field))
-    for candidate in candidates:
-        if candidate:
-            return candidate
-    raise RuntimeError("could not find an access token in auth.dat")
 
 
 def replace_field(line, field_name, value):
@@ -242,16 +211,23 @@ def save_access_token(auth_path, access_token):
     atomic_write(auth_path, ("\n".join(updated) + "\n").encode("utf-8"))
 
 
-def get_token_endpoint(access_token):
-    claims = decode_jwt_claims(access_token)
+def refresh_token_claims(token):
+    """Return OSCAR-compatible issuer, authorized client, and scope claims."""
+    claims = decode_jwt_claims(token, "refresh token")
     issuer = claims.get("iss")
+    client_id = claims.get("azp")
+    scope = claims.get("scope")
     if not isinstance(issuer, str) or not issuer.startswith("https://"):
-        raise RuntimeError("access token has no valid HTTPS issuer")
-    configuration = http_json(issuer.rstrip("/") + "/.well-known/openid-configuration")
-    endpoint = configuration.get("token_endpoint")
-    if not isinstance(endpoint, str) or not endpoint.startswith("https://"):
-        raise RuntimeError("OpenID configuration has no valid HTTPS token endpoint")
-    return endpoint
+        raise RuntimeError("refresh token has no valid HTTPS issuer (iss)")
+    parsed_issuer = urllib.parse.urlsplit(issuer)
+    if not parsed_issuer.netloc or parsed_issuer.query or parsed_issuer.fragment:
+        raise RuntimeError("refresh token contains an invalid issuer (iss)")
+    if not isinstance(client_id, str) or not client_id.strip():
+        raise RuntimeError("refresh token has no authorized client (azp)")
+    if not isinstance(scope, str) or not scope.strip():
+        raise RuntimeError("refresh token has no scope claim")
+    endpoint = issuer.rstrip("/") + "/protocol/openid-connect/token"
+    return endpoint, client_id, scope
 
 
 def request_token(endpoint, form):
@@ -260,12 +236,6 @@ def request_token(endpoint, form):
 
 
 def get_or_refresh_tokens(auth_path, refresh_path):
-    # The access token may already be expired. Decode its issuer only to discover
-    # the OAuth endpoint; validity is determined by the authorization server when
-    # it validates the refresh token grant below.
-    access_token = read_access_token(auth_path)
-    decode_jwt_claims(access_token)
-
     configured_refresh_token = os.environ.get("REFRESH_TOKEN", "").strip()
     try:
         with open(refresh_path, "r", encoding="utf-8") as source:
@@ -283,20 +253,15 @@ def get_or_refresh_tokens(auth_path, refresh_path):
         log("Initialized refresh.dat from the configured refresh_token input")
     if not refresh_token:
         raise RuntimeError("refresh.dat is missing and no refresh_token input was provided")
+
     check_refresh_token_expiry(refresh_token)
-
-    client_id = os.environ.get("CLIENT_ID", "")
-    client_secret = os.environ.get("CLIENT_SECRET", "")
-    if not client_id or not client_secret:
-        raise RuntimeError("OAuth client credentials are required to refresh the access token")
-
-    endpoint = get_token_endpoint(access_token)
-    log("Refresh token is unexpired; requesting access-token renewal")
+    endpoint, client_id, scope = refresh_token_claims(refresh_token)
+    log("Requesting access-token renewal using the refresh token's issuer, authorized client, and scope")
     result = request_token(endpoint, {
-        "client_id": client_id,
-        "client_secret": client_secret,
         "grant_type": "refresh_token",
         "refresh_token": refresh_token,
+        "client_id": client_id,
+        "scope": scope,
     })
     new_access_token = result.get("access_token")
     if not new_access_token:

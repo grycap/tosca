@@ -6,7 +6,7 @@
     kubeconfig_path: /etc/kubernetes/admin.conf
     elastic_namespace: kube-system
     im_auth_pvc_name_effective: im-auth
-    im_refresh_credentials_secret: im-token-refresh-credentials
+    im_refresh_secret: im-token-refresh
     im_auth_bootstrap_secret: im-auth-bootstrap
     token_refresh_image_effective: python:3.12-slim
     refresh_script_url: https://raw.githubusercontent.com/grycap/tosca/refs/heads/k8s_elastic/artifacts/lrms/k8s_refresh_token.py
@@ -29,23 +29,19 @@
           - auth_token.token | length > 0
           - refresh_token is defined
           - refresh_token | length > 0
-          - CLIENT_ID is defined
-          - CLIENT_SECRET is defined
-          - CLIENT_ID | length > 0
-          - CLIENT_SECRET | length > 0
           - im_url is defined
           - im_url is match('^https://')
           - IM_INFRASTRUCTURE_ID is defined
           - IM_INFRASTRUCTURE_ID | length > 0
         fail_msg: >-
           Elastic Kubernetes requires valid auth_token bootstrap credentials, a supplied
-          refresh_token, CLIENT_ID/CLIENT_SECRET, Python 3 with outbound HTTPS access,
+          refresh_token, and Python 3 with outbound HTTPS access,
           HTTPS im_url, IM infrastructure ID, and consistent worker/resource limits.
       no_log: true
 
-    - name: Check if the OAuth client credential Secret exists
+    - name: Check if the refresh token Secret already exists
       command: >
-        kubectl -n {{ elastic_namespace | quote }} get secret {{ im_refresh_credentials_secret | quote }}
+        kubectl -n {{ elastic_namespace | quote }} get secret {{ im_refresh_secret | quote }}
       environment:
         KUBECONFIG: "{{ kubeconfig_path }}"
       register: refresh_secret_check
@@ -77,12 +73,10 @@
           when:
             - (refresh_token_value | regex_search('^ott://')) is not none
 
-        - name: Apply the supplied refresh token and OAuth client credentials Secret
+        - name: Apply the supplied refresh token Secret
           ansible.builtin.shell: >-
-            kubectl -n {{ elastic_namespace | quote }} create secret generic {{ im_refresh_credentials_secret | quote }}
+            kubectl -n {{ elastic_namespace | quote }} create secret generic {{ im_refresh_secret | quote }}
             --from-literal=refresh-token={{ refresh_token_value | quote }}
-            --from-literal=client-id={{ CLIENT_ID | quote }}
-            --from-literal=client-secret={{ CLIENT_SECRET | quote }}
             --dry-run=client -o yaml | kubectl apply -f -
           args:
             executable: /bin/bash
@@ -212,18 +206,8 @@
                           - name: REFRESH_TOKEN
                             valueFrom:
                               secretKeyRef:
-                                name: {{ im_refresh_credentials_secret }}
+                                name: {{ im_refresh_secret }}
                                 key: refresh-token
-                          - name: CLIENT_ID
-                            valueFrom:
-                              secretKeyRef:
-                                name: {{ im_refresh_credentials_secret }}
-                                key: client-id
-                          - name: CLIENT_SECRET
-                            valueFrom:
-                              secretKeyRef:
-                                name: {{ im_refresh_credentials_secret }}
-                                key: client-secret
                           - name: AUTH_BOOTSTRAP_URL
                             valueFrom:
                               secretKeyRef:
