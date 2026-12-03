@@ -21,11 +21,11 @@
 Configuration is supplied through environment variables so credentials never
 need to appear in process arguments:
   AUTH_FILE, REFRESH_TOKEN_FILE, REFRESH_TOKEN, AUTH_BOOTSTRAP_URL,
-  AUTH_BOOTSTRAP_TOKEN, POD_NAMESPACE, RESTART_DEPLOYMENT.
+  AUTH_BOOTSTRAP_TOKEN.
 """
 
 import base64
-import hashlib
+
 import json
 import os
 import re
@@ -63,16 +63,6 @@ def atomic_write(path, data):
         if os.path.exists(temp_path):
             os.unlink(temp_path)
 
-
-def sha256_file(path):
-    try:
-        digest = hashlib.sha256()
-        with open(path, "rb") as source:
-            for block in iter(lambda: source.read(65536), b""):
-                digest.update(block)
-        return digest.hexdigest()
-    except FileNotFoundError:
-        return None
 
 
 def http_json(url, data=None, headers=None, timeout=30):
@@ -274,54 +264,13 @@ def get_or_refresh_tokens(auth_path, refresh_path):
     return True
 
 
-def restart_adapter_if_configured():
-    deployment = os.environ.get("RESTART_DEPLOYMENT", "").strip()
-    namespace = os.environ.get("POD_NAMESPACE", "kube-system").strip()
-    if not deployment:
-        return
-    token_path = "/var/run/secrets/kubernetes.io/serviceaccount/token"
-    ca_path = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
-    try:
-        with open(token_path, "r", encoding="utf-8") as source:
-            bearer = source.read().strip()
-        context = ssl.create_default_context(cafile=ca_path)
-        url = "https://kubernetes.default.svc/apis/apps/v1/namespaces/{}/deployments/{}".format(
-            urllib.parse.quote(namespace, safe=""), urllib.parse.quote(deployment, safe=""))
-        patch = {"spec": {"template": {"metadata": {"annotations": {
-            "im-autoscaler.grycap.eu/auth-updated-at": str(int(time.time()))
-        }}}}}
-        request = urllib.request.Request(
-            url,
-            data=json.dumps(patch).encode("utf-8"),
-            method="PATCH",
-            headers={
-                "Authorization": "Bearer " + bearer,
-                "Content-Type": "application/strategic-merge-patch+json",
-            },
-        )
-        with urllib.request.urlopen(request, context=context, timeout=15) as response:
-            response.read()
-        log("Restarted deployment {} after auth.dat changed".format(deployment))
-    except urllib.error.HTTPError as error:
-        if error.code == 404:
-            log("Adapter Deployment is not present yet; skipping restart")
-            return
-        raise RuntimeError("Kubernetes Deployment restart failed with HTTP {}".format(error.code)) from None
-    except (urllib.error.URLError, TimeoutError, OSError) as error:
-        raise RuntimeError("Kubernetes Deployment restart failed ({})".format(type(error).__name__)) from None
-
-
 def main():
     auth_path = os.environ.get("AUTH_FILE", DEFAULT_AUTH_FILE)
     refresh_path = os.environ.get("REFRESH_TOKEN_FILE", DEFAULT_REFRESH_TOKEN_FILE)
-    before = sha256_file(auth_path)
-    if not before:
+    if not os.path.exists(auth_path):
         download_auth_file(auth_path)
 
     get_or_refresh_tokens(auth_path, refresh_path)
-    after = sha256_file(auth_path)
-    if before != after:
-        restart_adapter_if_configured()
     return 0
 
 

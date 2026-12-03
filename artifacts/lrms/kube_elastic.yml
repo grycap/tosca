@@ -13,6 +13,7 @@
     ca_chart_version_effective: "{{ ca_chart_version | default('9.60.1') }}"
     ca_image_tag_effective: "{{ ca_image_tag | default('v1.36.2') }}"
     im_adapter_image_effective: "{{ im_autoscaler_image | default('ghcr.io/grycap/im-autoscaler:latest') }}"
+    im_auth_reload_interval_effective: "{{ im_auth_reload_interval | default('2m') }}"
     resource_reservation_effective: "{{ resource_reservation_percent | default(20) }}"
     max_pods_effective: "{{ max_pods | default(110) }}"
     min_workers_effective: "{{ min_wn_num | default(0) }}"
@@ -108,44 +109,13 @@
       register: refresh_script_configmap
       changed_when: "'created' in refresh_script_configmap.stdout or 'configured' in refresh_script_configmap.stdout"
 
-    - name: Create refresh CronJob and its least-privilege rollout RBAC
+    - name: Create refresh CronJob
       ansible.builtin.copy:
         dest: "/var/tmp/im-token-refresh.yaml"
         owner: root
         group: root
         mode: '0600'
         content: |
-          apiVersion: v1
-          kind: ServiceAccount
-          metadata:
-            name: im-token-refresh
-            namespace: {{ elastic_namespace }}
-          ---
-          apiVersion: rbac.authorization.k8s.io/v1
-          kind: Role
-          metadata:
-            name: im-token-refresh
-            namespace: {{ elastic_namespace }}
-          rules:
-            - apiGroups: ["apps"]
-              resources: ["deployments"]
-              resourceNames: ["im-externalgrpc"]
-              verbs: ["get", "patch"]
-          ---
-          apiVersion: rbac.authorization.k8s.io/v1
-          kind: RoleBinding
-          metadata:
-            name: im-token-refresh
-            namespace: {{ elastic_namespace }}
-          subjects:
-            - kind: ServiceAccount
-              name: im-token-refresh
-              namespace: {{ elastic_namespace }}
-          roleRef:
-            apiGroup: rbac.authorization.k8s.io
-            kind: Role
-            name: im-token-refresh
-          ---
           apiVersion: v1
           kind: PersistentVolumeClaim
           metadata:
@@ -175,8 +145,7 @@
                 backoffLimit: 2
                 template:
                   spec:
-                    serviceAccountName: im-token-refresh
-                    automountServiceAccountToken: true
+                    automountServiceAccountToken: false
                     securityContext:
                       runAsNonRoot: true
                       runAsUser: 65532
@@ -199,10 +168,6 @@
                         command: ["python3"]
                         args: ["/opt/im-token-refresh/k8s_refresh_token.py"]
                         env:
-                          - name: POD_NAMESPACE
-                            valueFrom:
-                              fieldRef:
-                                fieldPath: metadata.namespace
                           - name: REFRESH_TOKEN
                             valueFrom:
                               secretKeyRef:
@@ -222,8 +187,6 @@
                             value: /usr/local/ec3/auth.dat
                           - name: REFRESH_TOKEN_FILE
                             value: /usr/local/ec3/refresh.dat
-                          - name: RESTART_DEPLOYMENT
-                            value: im-externalgrpc
                           - name: PYTHONDONTWRITEBYTECODE
                             value: "1"
                         securityContext:
@@ -393,6 +356,7 @@
                       - --im-url={{ im_url }}
                       - --infrastructure-id={{ IM_INFRASTRUCTURE_ID }}
                       - --im-auth-file=/usr/local/ec3/auth.dat
+                      - --im-auth-reload-interval={{ im_auth_reload_interval_effective }}
                       - --worker-node-name=wn
                       - --node-group-id={{ IM_INFRASTRUCTURE_ID }}/wn
                       - --node-provider-id-template=im://{{ IM_INFRASTRUCTURE_ID }}/{imID}
@@ -427,7 +391,7 @@
                     persistentVolumeClaim:
                       claimName: {{ im_auth_pvc_name_effective }}
 
-    - name: Apply refresh CronJob and RBAC before starting the adapter
+    - name: Apply refresh CronJob before starting the adapter
       command: kubectl apply -f "/var/tmp/im-token-refresh.yaml"
       environment:
         KUBECONFIG: "{{ kubeconfig_path }}"
