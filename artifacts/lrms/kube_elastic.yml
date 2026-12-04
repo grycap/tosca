@@ -358,8 +358,6 @@
                       - --infrastructure-id={{ IM_INFRASTRUCTURE_ID }}
                       - --im-auth-file=/usr/local/ec3/auth.dat
                       - --im-auth-reload-interval={{ im_auth_reload_interval_effective }}
-                      - --worker-node-name=wn
-                      - --node-group-id={{ IM_INFRASTRUCTURE_ID }}/wn
                       - --node-provider-id-template=im://{{ IM_INFRASTRUCTURE_ID }}/{imID}
                       - --min-size={{ min_workers_effective }}
                       - --max-size={{ max_workers_effective }}
