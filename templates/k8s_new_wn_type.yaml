@@ -6,7 +6,7 @@ imports:
 description: Add a new WN type to the Kubernetes cluster (Heterogeneous cluster). Not compatible with Elasticity (yet).
 
 metadata:
-  template_version: "1.0.0"
+  template_version: "1.1.0"
   template_name: New WN Type
   display_name: Add a new WN type with diferent features
   icon: images/k8swn.png
@@ -66,11 +66,6 @@ topology_template:
       constraints:
         - valid_values: [ 0 GiB, 10 GiB, 20 GiB, 50 GiB, 100 GiB, 200 GiB, 500 GiB, 1 TiB, 2 TiB ]
 
-    wng_kube_nvidia_support:
-      type: boolean
-      description: Flag to add NVIDIA support
-      default: false
-
   node_templates:
 
     wng_node:
@@ -78,7 +73,6 @@ topology_template:
       properties:
         front_end_ip: { get_attribute: [ front, private_address, 0 ] }
         version: { get_input: kube_version }
-        nvidia_support: { get_input: wng_kube_nvidia_support }
         cri_runtime: { get_input: kube_cri_runtime }
         csi_driver: { get_input: kube_csi_driver }
       requirements:
