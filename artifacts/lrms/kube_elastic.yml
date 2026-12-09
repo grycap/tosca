@@ -246,7 +246,7 @@
             scan-interval: 60s
             scale-down-enabled: true
             max-nodes-total: "{{ (max_workers_effective | int) + 1 }}"
-            skip-nodes-with-local-storage: true
+            skip-nodes-with-local-storage: false
             skip-nodes-with-system-pods: false
             scale-down-unneeded-time: 5m
             scale-down-delay-after-add: 5m
