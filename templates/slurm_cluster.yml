@@ -16,7 +16,6 @@ metadata:
     WNs Features: wn_.*
     SLURM Features: slurm_.*
   childs:
-    - slurm_elastic.yaml
     - slurm_galaxy.yml
     - glusterfs.yml
     - docker_cluster.yaml

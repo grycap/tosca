@@ -9,7 +9,7 @@
     im_refresh_secret: im-token-refresh
     im_auth_bootstrap_secret: im-auth-bootstrap
     token_refresh_image_effective: python:3.12-slim
-    refresh_script_url: https://raw.githubusercontent.com/grycap/tosca/refs/heads/k8s_elastic/artifacts/lrms/k8s_refresh_token.py
+    refresh_script_url: https://raw.githubusercontent.com/grycap/tosca/refs/heads/main/artifacts/lrms/k8s_refresh_token.py
     ca_chart_version_effective: "{{ ca_chart_version | default('9.60.1') }}"
     ca_image_tag_effective: "{{ ca_image_tag | default('v1.36.2') }}"
     im_adapter_image_effective: "{{ im_autoscaler_image | default('ghcr.io/grycap/im-autoscaler:latest') }}"
