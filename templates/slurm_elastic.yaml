@@ -10,7 +10,7 @@ metadata:
   template_name: Elastic
   display_name: Make SLURM Virtual Cluster Elastic
   icon: images/elasticity.png
-  tag: elastic
+  tag: deprecated
   tabs:
     Elastic Data:
       - max_wn_num
