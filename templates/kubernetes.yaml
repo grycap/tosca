@@ -1,13 +1,13 @@
 tosca_definitions_version: tosca_simple_yaml_1_0
 
 imports:
-  - grycap_custom_types: https://raw.githubusercontent.com/grycap/tosca/main/custom_types.yaml
+  - grycap_custom_types: https://raw.githubusercontent.com/grycap/tosca/k8s_elastic/custom_types.yaml
 
 description: Deploy a Kubernetes Virtual Cluster.
 
 metadata:
   template_name: Kubernetes
-  template_version: "1.4.4"
+  template_version: "1.4.5"
   display_name: Deploy a Kubernetes Virtual Cluster
   icon: images/kubernetes.png
   order: 3
@@ -154,9 +154,9 @@ topology_template:
     kube_version:
       type: string
       description: Version of Kubernetes to install
-      default: "1.36.4"
+      default: "1.37.4"
       constraints:
-        - valid_values: [ "1.36.4", "1.37.0", "1.35.8", "1.34.11", "1.33.13", "1.32.12", "1.31.13", "1.30.14" ]
+        - valid_values: [ "1.37.4", "1.36.8", "1.35.12", "1.34.13", "1.33.13", "1.32.13", "1.31.13", "1.30.14" ]
     kube_cri_runtime:
       type: string
       description: CRI Runtime to use with Kubernetes

@@ -2351,6 +2351,16 @@ node_types:
             remote_storage_credentials: { get_property: [ SELF, remote_storage, credentials] }
             remote_storage_path: { get_property: [ SELF, remote_storage, path ] }
 
+  tosca.nodes.ec3.K8sElasticCluster:
+    derived_from: tosca.nodes.ec3.Application
+    properties:
+      auth_token:
+        type: map
+        entry_schema:
+          type: string
+        description: Auth data with the URL and token to get the auth data from IM-Dashboard
+        required: true
+
 policy_types:
 
   tosca.policies.indigo.Placement:

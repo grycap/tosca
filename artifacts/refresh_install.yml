@@ -8,15 +8,18 @@
         state: directory
         mode: '755'
 
-    - get_url:
+    - name: Download refresh_token.py
+      get_url:
         dest: /usr/local/ec3/refresh_token.py
         url: https://raw.githubusercontent.com/grycap/ec3/master/templates/refresh_token.py
         mode: '700'
 
-    - command: "/usr/local/ec3/refresh_token.py {{ CLIENT_ID }} {{ CLIENT_SECRET }}"
+    - name: Get refresh token
+      command: "/usr/local/ec3/refresh_token.py {{ CLIENT_ID }} {{ CLIENT_SECRET }}"
       ignore_errors: true
 
-    - cron:
+    - name: Add cron job to refresh token
+      cron:
         name: "refresh token"
         minute: "*/5"
         job: "[ -f /usr/local/ec3/auth.dat ] && /usr/local/ec3/refresh_token.py {{ CLIENT_ID }} {{ CLIENT_SECRET }}"
