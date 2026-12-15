@@ -11,7 +11,7 @@
           - IM_INFRASTRUCTURE_ID is defined
           - IM_INFRASTRUCTURE_ID | length > 0
           - IM_NODE_NUM is defined
-          - IM_NODE_NUM | length > 0
+          - IM_NODE_NUM | string | length > 0
         fail_msg: >-
           The IM must inject IM_INFRASTRUCTURE_ID and IM_NODE_NUM for each worker;
           refusing to register a placeholder providerID.
