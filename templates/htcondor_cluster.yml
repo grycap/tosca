@@ -10,7 +10,7 @@ description: >
 
 metadata:
   template_name: HTCondor
-  template_version: "1.0.0"
+  template_version: "1.0.1"
   display_name: HTCondor virtual cluster
   icon: images/htcondor.png
   tabs:
@@ -103,9 +103,9 @@ topology_template:
     htcondor_version:
       type: string
       description: Version of HTCondor to be installed
-      default: "24.x"
+      default: "26.x"
       constraints:
-        - valid_values: [ '23.0', '23.x', '24.0', '24.x' ]
+        - valid_values: [ '26.0', '26.x', '25.0', '25.x', '24.0', '24.x' ]
 
   node_templates:
 
