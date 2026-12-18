@@ -11,7 +11,7 @@
     token_refresh_image_effective: python:3.12-slim
     refresh_script_url: https://raw.githubusercontent.com/grycap/tosca/refs/heads/main/artifacts/lrms/k8s_refresh_token.py
     ca_chart_version_effective: "{{ ca_chart_version | default('9.60.1') }}"
-    ca_image_tag_effective: "{{ ca_image_tag | default('v1.36.2') }}"
+    ca_image_tag_effective: "v{{ ca_image_tag | default('1.36.2') | regex_replace('^v', '') }}"
     im_adapter_image_effective: "{{ im_autoscaler_image | default('ghcr.io/grycap/im-autoscaler:latest') }}"
     im_auth_reload_interval_effective: "{{ im_auth_reload_interval | default('2m') }}"
     resource_reservation_effective: "{{ resource_reservation_percent | default(20) }}"
@@ -39,6 +39,17 @@
           refresh_token, and Python 3 with outbound HTTPS access,
           HTTPS im_url, IM infrastructure ID, and consistent worker/resource limits.
       no_log: true
+
+    - name: Determine effective Cluster Autoscaler image tag based on Kubernetes version
+      set_fact:
+        ca_image_tag_effective: >-
+          v{{ (kube_version | regex_replace('^v', '')).split('.')[0:2] | join('.') }}.0
+      when:
+        - kube_version is defined
+        - >-
+            (ca_image_tag_effective | regex_replace('^v', '')).split('.')[0:2]
+            !=
+            (kube_version | regex_replace('^v', '')).split('.')[0:2]
 
     - name: Check if the refresh token Secret already exists
       command: >
