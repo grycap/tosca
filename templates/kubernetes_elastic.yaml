@@ -37,6 +37,13 @@ topology_template:
       description: Min Number of WNs in the cluster
       default: 0
       required: yes
+    ca_version:
+      type: string
+      description: Cluster Autoscaler version to be installed
+      default: "v1.37.0"
+      constraints:
+        - valid_values: [ "1.37.0", "1.36.2", "1.35.3", "1.34.6", "1.33.5", "1.32.7" ]
+      required: yes
 
   node_templates:
 
@@ -56,3 +63,5 @@ topology_template:
               auth_token: { get_property: [ SELF, auth_token ] }
               im_url: "https://im.egi.eu/im"
               refresh_token: { get_input: refresh_token }
+              ca_image_tag: { get_input: ca_version }
+              kube_version: { get_input: kube_version }
