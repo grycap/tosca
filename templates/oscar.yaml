@@ -7,7 +7,7 @@ description: Deploy an OSCAR Virtual Cluster.
 
 metadata:
   template_name: OSCAR
-  template_version: "1.9.2"
+  template_version: "1.9.3"
   display_name: Deploy an OSCAR Virtual Cluster
   icon: images/oscar.png
   order: 2
@@ -266,6 +266,10 @@ topology_template:
       type: string
       description: Default minimum disk size per volume
       default: 200Mi
+    kube_version:
+      type: string
+      description: Kubernetes version to be installed
+      default: "v1.32.9"
 
   node_templates:
 
@@ -329,7 +333,7 @@ topology_template:
         install_metrics: true
         install_nfs_client: true
         install_ingress: false
-        version: '1.32.9'
+        version: { get_input: kube_version }
         cert_manager: true
         cert_user_email: { get_input: cert_user_email }
         public_dns_name: { concat: [ get_input: cluster_name, '.', get_input: domain_name ] }
@@ -386,7 +390,7 @@ topology_template:
       type: tosca.nodes.indigo.LRMS.WorkerNode.Kubernetes
       properties:
         front_end_ip: { get_attribute: [ front, private_address, 0 ] }
-        version: '1.32.9'
+        version: { get_input: kube_version }
         cri_runtime: containerd
         nvidia_support: { get_input: kube_nvidia_support }
       requirements:
