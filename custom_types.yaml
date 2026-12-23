@@ -553,7 +553,7 @@ node_types:
         required: false
       kube_token:
         type: string
-        description: Kubernetes admoin token
+        description: Kubernetes admin token
         default: ""
         required: false
       kube_wn_cpus:
@@ -817,6 +817,10 @@ node_types:
         required: no
         type: string
         default: "flannel"
+      dual_stack:
+        required: no
+        type: boolean
+        default: false
     artifacts:
       kube_role:
         file: grycap.kubernetes
@@ -867,6 +871,7 @@ node_types:
             kube_ingress_type: { get_property: [ SELF, ingress_type ] }
             kube_install_local_path: { get_property: [ SELF, install_local_path_provisioner ] }
             kube_network: { get_property: [ SELF, network_plugin ] }
+            kube_dual_stack: { get_property: [ SELF, dual_stack ] }
 
   tosca.nodes.indigo.LRMS.WorkerNode.Slurm:
     derived_from: tosca.nodes.indigo.LRMS.WorkerNode
